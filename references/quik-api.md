@@ -31,6 +31,8 @@ The C# client (QuikSharp NuGet) wraps these. In Lua the `data` uses
 | Trading | `Trading.KillOrder(order)` | Cancel an active order |
 | Trading | `Trading.GetOrders(cls, sec)` | Order table for a paper |
 | Trading | `Trading.GetOrder_by_Number(num)` | One order by `OrderNum` |
+| Trading | `Trading.GetOptionBoard(optionClass, underlyingTicker)` | Option strike ladder for one underlying (e.g. `SPBOPT`, `BRX6`); can be empty |
+| Trading | `Trading.ParamRequest(cls, sec, "theorprice" / "volatility" / "last" / …)` | String-named params: option theo, implied vol, futures last |
 | Service | `Service.Ping()` / `Debug.Ping()` | `Ping` → `Pong` |
 | Service | `Service.IsConnected()`, `GetWorkingFolder()`, `GetScriptPath()`, `GetInfoParam(...)` | Terminal checks, `SERVERTIME`, `VERSION` |
 | Events | `quik.Events.OnQuote`, `OnOrder`, `OnTrade`, `OnParam`, `OnTransReply`, … | Callback-pushed events |
@@ -52,6 +54,16 @@ The C# client (QuikSharp NuGet) wraps these. In Lua the `data` uses
 **ParamTable / ParamEx2**
 - `ParamValue`, `ParamImage` are strings. Parse both; QUIK prints may contain
   spaces / non-breaking spaces / comma decimals — strip before `Parse`.
+- An **unsupported param** returns `value=[0.000000] image=[] type=0` — the same
+  shape as a real param whose value is zero. `type=0` (and an empty image) is the
+  tell. Never report that `0` as a real number.
+
+**OptionBoard row**
+- `Code` (option sec_code), `Shortname`, `Strike` (double), `OPTIONTYPE`
+  (`Call`/`Put`, sometimes `C`/`P`), `DAYSTOMATDATE` (whole days).
+- The board may be empty or partial; `GetClassSecurities(optionClass)` +
+  `optionbase` / `optiontype` / `strike` params is the fallback.
+- There are **no Greek fields** on the board or in `ParamTable` (see Gotchas).
 
 **Transactions**
 - `SendMarketOrder` / `SendLimitOrder` succeed when QUIK returns a valid
@@ -103,3 +115,11 @@ QIQU pushes these on the callback port: `OnConnected`/`OnDisconnected`,
   else the other one.
 - `GetFuturesLimit(...)` often fails with an empty client code — prefer
   `GetFuturesClientLimits` and filter cash rows by `LimitType == 0`.
+- **No option Greeks from QUIK.** On `SPBOPT`, `delta` / `gamma` / `theta` /
+  `vega` / `rho` all return an empty `type=0` row, case-insensitively; the MOEX
+  ISS option-board schema has no Greek column either. Compute them (Black-76)
+  from `theorprice`, `volatility`, `DAYSTOMATDATE` and a parity forward.
+- `optionbase` returns the underlying **ticker string**, not a price — it cannot
+  serve as the forward.
+- `GetOptionBoard` rows can be empty or missing an expiry; match `Expiration`
+  explicitly and fail closed if 0 or >1 options match a requested strike/type.

@@ -32,6 +32,16 @@ Skeletons and semantics that transfer to any QUIK bot written in C# (or Lua).
   (`MaxDayLimitOrderNo`); over the cap → fail-stop.
 - QUIK may fill a clip **partially**; a "completed" order after `Quantity`
   filled. No FOK in this stack.
+- **Rate-limit kills per ticket** (`TryClaimKill`, ~1.2 s re-arm). QUIK keeps a
+  just-killed order `Active` for a few hundred ms; killing it again too soon
+  desynchronizes request/response correlation and the next send can hang.
+- **Poll the active count for ~3 s after a sweep** before declaring a kill
+  failed. Counting immediately returns the stale `Active` state and looks like
+  "could not be killed".
+- **A send that timed out may still have landed.** Re-read the order table, and
+  sweep again on exit rather than trusting the local ticket.
+- `KillOrder` takes a `QuikSharp.DataStructures.Transaction.Order` and returns a
+  value, not `bool` — do not pattern-match it as a boolean.
 
 ## Level II flows
 
@@ -44,6 +54,44 @@ Skeletons and semantics that transfer to any QUIK bot written in C# (or Lua).
   cannot provide `N`, skip. Otherwise `Dom: false` = plain top-of-book.
 - Same-side inventory check before quoting: net position (futures) or
   `depo_limits` current balance (stocks).
+
+## Param subscription vs polling
+
+- `ParamRequest(cls, sec, name)` **subscribes**; QUIK then pushes changes via
+  `OnParam` for that paper. Subscribe once at startup for everything you need
+  (`theorprice`, `BID`, `OFFER`, `BIDDEPTH`, `OFFERDEPTH`, `last`, …).
+- The engine loop's `TimerSeconds` is only a **silent-market safety net**. It
+  does not define the update rate, does not slow reaction to a price move, and
+  raising it will not quiet a debug log that prints on every `OnParam`.
+- `OnParam` gives you the pushed table, but the common and robust pattern is to
+  re-read the individual param (`ParamRequest` is idempotent; then
+  `GetParamEx2`) rather than parse the concatenated push payload.
+- QUIK frequently returns an **empty table on the first read** right after a
+  subscription — retry once or twice with a short delay.
+- Re-read **all** params you report per tick. A cached bid/offer from startup is
+  a stale quote, and the bot will happily price against it.
+
+## Options: pricing and Greeks
+
+- Resolve one option per leg by exact `Strike` + `OptionType` + `Expiration`.
+  Fail closed on 0 or >1 matches; never auto-detect the expiry for a trading bot.
+- **Forward from put-call parity** on the same strike/expiry:
+  `F = theoCall − theoPut + K`. Prefer it over the futures `last` because it is
+  self-consistent with the theos being reported against.
+- **Black-76** (zero rates, zero dividends, European) is MOEX's model for
+  `SPBOPT`. Inputs: `theorprice`, `volatility` (percent), strike, `T`.
+- **Solve `T`** by bisection so the model reproduces the quoted `theorprice`;
+  do not assume `DAYSTOMATDATE / 365` (undocumented day-count; it was ~0.5 day
+  off in practice).
+- If the board has no `volatility`, back-solve it from the leg's own theo, so
+  the Greeks correspond to the price actually traded.
+- **Stale-forward diagnostic (`theoCalc`)**: price with the same vol and `T`,
+  but forward = live futures `last`. The gap isolates forward staleness and is
+  the earliest warning that your theo anchor is old. Compare it as a **fraction
+  of theo** with a one-price-step floor, not a fixed price.
+- Report every Greek from the model, and report `n/a` when an input is missing —
+  never `0` (a zero delta reads as "no exposure").
+- MOEX convention: theta **per calendar day**, vega **per 1 volatility point**.
 
 ## Sessions and clocks
 
@@ -79,10 +127,18 @@ Skeletons and semantics that transfer to any QUIK bot written in C# (or Lua).
   if the computed spread deviates wildly from the quotes, the multipliers are
   likely misconfigured → quit.
 
-## Multiple clients / single machine
+## Multiple clients / multiple legs / single machine
 
 - One C# client per Lua bridge pair. To run several bots, start several bridge
   scripts on distinct ports (response even, callback = response + 1).
+- **Within one process, serialize every QUIK call with one lock.** QuikSharp
+  owns a single TCP socket; two legs issuing commands concurrently can interleave
+  request/response frames and desynchronize correlation — which is how a send
+  ends up waiting forever. One global `SemaphoreSlim` is safer than per-leg
+  locks; the cost is that one leg's 20 s send timeout briefly stalls the others.
+- Legs are independent in **pricing and order state**, not in how they talk to
+  QUIK. Reject two legs that resolve to the same option at startup — otherwise
+  each leg's kill sweep cancels the other's order.
 - To verify a slot is free: send a `Ping`; a hang on connect means the pair is
   already taken by another client.
 - Find the offending process with the OS TCP table: the `LISTENING` pid belongs

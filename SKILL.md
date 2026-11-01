@@ -20,8 +20,9 @@ your C# app → Lua bridge (2 TCP ports) → QUIK → MOEX
 - Writing or debugging a C# client against QUIK (QuikSharp `Quik` object).
 - Writing or extending the Lua bridge (`qsfunctions.lua`-style dispatch,
   `qscallbacks.lua`-style event push).
-- Any QUIK programming task touching order books, futures or calendar spreads,
-  FORTS money/GO, positions, trade sessions.
+- Any QUIK programming task touching order books, futures, calendar spreads or
+  **futures options** (`SPBOPT`: strike ladders, theoretical price, volatility,
+  Greeks), FORTS money/GO, positions, trade sessions.
 
 **Before using a QUIKSharp/QLUA function**, read `references/quik-api.md`
 (command map, data structures, callbacks). **Before writing bot loops / order
@@ -61,6 +62,25 @@ lifecycle logic**, read `references/quik-patterns.md`.
     and/or discover the actual listener by scanning the local TCP listeners.
 12. **Build/run lock**: replacing the app's DLL while a bot runs fails (file
     locked). Stop bots before rebuild.
+13. **QUIK/MOEX does not publish option Greeks.** On `SPBOPT`, `delta`,
+    `gamma`, `theta`, `vega` and `rho` all return an **empty `type=0` row**
+    (`value=0.000000`, empty image) — byte-for-byte identical to a param name
+    that does not exist. A `0` there means "no such field", not "zero
+    exposure". Compute Greeks yourself and report a missing one as `n/a`,
+    never `0`.
+14. **`ParamRequest` subscribes; `OnParam` is the update.** After subscription
+    QUIK pushes every change as it happens. A polling `TimerSeconds` is only a
+    safety net for a quiet board — it does **not** throttle or define the update
+    rate, and lowering it does not make the bot react faster to theo. A debug
+    line written on every `OnParam` is far busier than the poll interval
+    suggests.
+15. **Kill/re-arm race.** QUIK keeps reporting a just-killed order as `Active`
+    for a few hundred ms. Killing the same ticket again too soon desynchronizes
+    request/response correlation and the following `SendLimitOrder` can hang.
+    Rate-limit kills per ticket (~1.2 s re-arm) and poll the active count for
+    ~3 s after a sweep before declaring it failed.
+16. **A send that times out may still land.** Never treat a timeout as "not
+    sent": re-read the order table before retrying, and sweep again on exit.
 
 ## Rules of thumb
 
@@ -69,3 +89,34 @@ lifecycle logic**, read `references/quik-patterns.md`.
   kill, count fills from `Quantity − Balance`, and count a fill that races a kill.
 - Cash and positions come from futures/stock limit tables; do not treat a failed
   read as "flat / no money" — skip or quit, but never assume zero.
+
+## Options (`SPBOPT`)
+
+`Trading.GetOptionBoard(optionClass, underlyingTicker)` returns the strike
+ladder. Each row carries `Code` (the option sec), `Strike`, `OPTIONTYPE` and
+`DAYSTOMATDATE`; the board can come back empty, so fall back to
+`GetClassSecurities` + `optionbase`/`optiontype` params.
+
+Per-option params that matter: `theorprice`, `volatility` (percent),
+`optionbase` (underlying **ticker only** — not a forward), `optiontype`,
+`expiration`, `strike`, `BID`/`OFFER` and their depths. There is no Greek
+column — see fact 13.
+
+Pricing rules that are easy to get wrong:
+
+- **Forward from put-call parity on the same strike and expiry**
+  (`F = theoCall − theoPut + K`), not from the futures `last`. Parity is
+  self-consistent with the theos the Greeks are reported against.
+- **Black-76** (zero rates, zero dividends, European) is MOEX's own model for
+  this board.
+- **Solve `T`, do not assume `days/365`.** MOEX's day-count is undocumented and
+  `DAYSTOMATDATE` is whole days; bisect `T` so the model reproduces the quoted
+  `theorprice` (it landed ~26.5 d against a reported 26).
+- **Stale-forward diagnostic**: price again with the same vol and `T` but
+  forward = live futures `last` (`theoCalc`). The gap isolates forward
+  staleness. Judge it as a **fraction of theo**, not a fixed price — 0.05 is
+  1.1% of a 4.53 option but 17% of a 0.30 one.
+- MOEX conventions: **theta per calendar day**, **vega per 1 vol point**.
+
+See `references/quik-patterns.md` for the full option pattern, and
+`references/quik-api.md` for the option-board fields.
