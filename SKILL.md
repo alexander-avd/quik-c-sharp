@@ -1,6 +1,6 @@
 ---
-name: QUIK C Sharp
-description: Portable knowledge for programming QUIK from C#/.NET (QuikSharp client) or for QLUA Lua bridge scripts inside QUIK. Use when working with the QUIKSharp JSON-over-TCP protocol, QLUA functions, order books (Level II), FORTS futures/spreads, money/position limits, sessions, or send/kill order logic in any QUIK project.
+name: quik-c-sharp
+description: Guides development and migration of native C#/.NET QUIKSharp bots and QLUA bridges. Use for QUIK market making, event-driven market data, Level II books, options, FORTS futures and spreads, multi-bot operation, risk limits, sessions, order execution and cancellation.
 ---
 
 # QUIK C Sharp (portable skill)
@@ -28,7 +28,35 @@ your C# app → Lua bridge (2 TCP ports) → QUIK → MOEX
 (command map, data structures, callbacks). **Before writing bot loops / order
 lifecycle logic**, read `references/quik-patterns.md`.
 
-## Non-negotiable facts (learn these first)
+## Requirements for new bots and migrations
+
+- **Use C#/.NET throughout the running bot.** Implement strategy, pricing,
+  Greeks, risk, execution, hedging, monitoring and controls in C#. Keep QLUA
+  for the terminal bridge. A C# launcher that starts a Python strategy is an
+  incomplete port. Python may serve as an offline research or regression
+  reference. Verify normal startup and operation with Python absent from PATH.
+  Get explicit approval for any runtime exception.
+- **Drive continuous strategies from events.** Register handlers before
+  subscribing, seed the cache once, then apply `OnQuote` books directly.
+  Coalesce `OnParam` notifications by `(class_code, sec_code)` and read only
+  the required fields for dirty instruments. Reprice affected instruments
+  from memory. Never fetch the whole board on each callback or timer tick.
+- **Keep callbacks short.** Copy state, signal a serialized worker and
+  return. Keep bridge requests, logging I/O, Telegram and analytics off
+  callback threads. Preserve order and trade events separately from quotes.
+  Prioritize cancellations over background reads.
+- **Isolate bots.** Default to one process and one dedicated Lua port pair
+  per bot. Use a unique `BotId`, config, state, logs and instance lock.
+  Different ports still share account orders, positions and risk. Only
+  cancel orders whose ownership is verified, including on startup and exit.
+- **Default to read-only.** Require explicit live activation. Read-only and
+  dry-run paths must never send, replace or cancel orders, including during
+  error cleanup. Block new exposure on stale inputs or uncertain order state.
+- **Prove performance and safety.** Use the replay and request-count checks
+  in `references/quik-patterns.md`. Report measured latency separately from
+  estimates and distinguish simulated tests from terminal tests.
+
+## Bridge behavior and trading conventions
 
 1. **One TCP client per bridge script.** A bridge listens on a response port
    and a callback port (`response + 1`). A second client on the same pair hangs
@@ -51,7 +79,8 @@ lifecycle logic**, read `references/quik-patterns.md`.
    `SendLimitOrder`, and every send counts against a day/trade cap.
 8. **One-sided timeout discipline**: reads may throw transiently (retry once,
    keep the process), but a failed send/kill/GetOrder of your working ticket is
-   a fail-stop: log, cancel working, notify, exit.
+   a fail-stop: block sends, reconcile, attempt verified owned cancellations,
+   alert on unresolved orders and exit.
 9. **Sessions are PC-local `HH:mm`.** `end <= start` (e.g. `00:01`–`00:00`) is a
    disabled slot, not overnight. Flatten pending orders a few seconds before
    `TimeEnd`; quote again at `TimeStart`. Expiry timestamps compare in UTC.
@@ -68,19 +97,18 @@ lifecycle logic**, read `references/quik-patterns.md`.
     that does not exist. A `0` there means "no such field", not "zero
     exposure". Compute Greeks yourself and report a missing one as `n/a`,
     never `0`.
-14. **`ParamRequest` subscribes; `OnParam` is the update.** After subscription
-    QUIK pushes every change as it happens. A polling `TimerSeconds` is only a
-    safety net for a quiet board — it does **not** throttle or define the update
-    rate, and lowering it does not make the bot react faster to theo. A debug
-    line written on every `OnParam` is far busier than the poll interval
-    suggests.
+14. **`ParamRequest` subscribes; `OnParam` signals a change.** Check the
+    installed bridge payload. The standard scripts here send instrument
+    identifiers only. Use timers for freshness, session boundaries, scheduled
+    actions and bounded reconciliation. Do not wait for a timer to process events.
 15. **Kill/re-arm race.** QUIK keeps reporting a just-killed order as `Active`
     for a few hundred ms. Killing the same ticket again too soon desynchronizes
     request/response correlation and the following `SendLimitOrder` can hang.
     Rate-limit kills per ticket (~1.2 s re-arm) and poll the active count for
     ~3 s after a sweep before declaring it failed.
-16. **A send that times out may still land.** Never treat a timeout as "not
-    sent": re-read the order table before retrying, and sweep again on exit.
+16. **A send that times out may still land.** Never retry automatically.
+    A single empty order scan cannot rule out late acceptance. Keep trading
+    blocked until the outcome is resolved; report unverified cleanup.
 
 ## Rules of thumb
 

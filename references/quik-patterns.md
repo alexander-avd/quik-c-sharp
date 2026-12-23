@@ -2,15 +2,17 @@
 
 Skeletons and semantics that transfer to any QUIK bot written in C# (or Lua).
 
-## Engine loop (busy-locked, fail-stop)
+## Event-driven C# engine
 
 1. `InitAsync`: validate config; resolve instrument (`class + sec`), account
    (`GetTradeAccount`), `SEC_PRICE_STEP`; subscribe the book.
-2. `RunAsync`: subscribe `OnQuote` / `OnOrder`; loop `StepAsync()` gated by a
-   timer (outside session → sleep until next `TimeStart`; in session → poll
-   every `TimerSeconds`, poll ~1 s near `TimeEnd`).
-3. Callbacks also trigger `StepAsync`, but a **busy lock** (`lock` + `_busy`
-   flag) guarantees steps never overlap.
+2. Register callbacks before subscriptions. Seed each required book and field,
+   retaining callbacks received during startup. Use a per-instrument generation
+   counter so a slow snapshot cannot overwrite a newer event.
+3. Use a single decision worker. Drain pending updates, compute from a coherent
+   snapshot, then check for work that arrived while busy before sleeping.
+   Never discard a wake-up just because a step is running. Recheck freshness,
+   session, risk and quote version immediately before sending.
 4. `StepUnlockedAsync` order: day-counter rollover → count-done → expiry →
    session window (flatten pending orders a few seconds before `TimeEnd`, quote
    again at `TimeStart`) → manage working ticket (fills → notify) → alarm/dry-run
@@ -19,7 +21,7 @@ Skeletons and semantics that transfer to any QUIK bot written in C# (or Lua).
    - **Read failures** (`GetQuoteLevel2`, `GetParamEx2`, …): log
      `tick error (will retry)`, keep the process.
    - **Send/Kill/GetOrder failures** on the working ticket: fail-stop — log,
-     cancel working, notify (Telegram etc.), exit.
+     reconcile, attempt cancellation of verified owned orders, notify and exit.
    - Chase/fade reprice replaces are log-only (do not spam notifications).
 
 ## Order lifecycle
@@ -38,8 +40,9 @@ Skeletons and semantics that transfer to any QUIK bot written in C# (or Lua).
 - **Poll the active count for ~3 s after a sweep** before declaring a kill
   failed. Counting immediately returns the stale `Active` state and looks like
   "could not be killed".
-- **A send that timed out may still have landed.** Re-read the order table, and
-  sweep again on exit rather than trusting the local ticket.
+- **A send that timed out may still have landed.** Persist intent before sending,
+  correlate transaction replies and tickets, then reconcile against the terminal.
+  Never blindly retry or claim a clean shutdown from one empty scan.
 - `KillOrder` takes a `QuikSharp.DataStructures.Transaction.Order` and returns a
   value, not `bool` — do not pattern-match it as a boolean.
 
@@ -63,13 +66,31 @@ Skeletons and semantics that transfer to any QUIK bot written in C# (or Lua).
 - The engine loop's `TimerSeconds` is only a **silent-market safety net**. It
   does not define the update rate, does not slow reaction to a price move, and
   raising it will not quiet a debug log that prints on every `OnParam`.
-- `OnParam` gives you the pushed table, but the common and robust pattern is to
-  re-read the individual param (`ParamRequest` is idempotent; then
-  `GetParamEx2`) rather than parse the concatenated push payload.
+- Check `qscallbacks.lua`. With the standard identifier-only `OnParam`, mark
+  the instrument dirty; fetch its required fields with `GetParamEx2` on the
+  worker. Clear the dirty flag before the read so a concurrent change schedules
+  another pass. Subscribe once per connection, including after reconnect.
+- When `OnQuote` carries Level II, replace the cached book directly, clearing
+  any side that disappeared. Keep only the latest pending book per instrument
+  for snapshot-based strategies. Strategies needing every transition must
+  preserve their event stream and detect gaps.
 - QUIK frequently returns an **empty table on the first read** right after a
   subscription — retry once or twice with a short delay.
-- Re-read **all** params you report per tick. A cached bid/offer from startup is
-  a stale quote, and the bot will happily price against it.
+- Cache static metadata. A single option update ordinarily affects that option;
+  a forward, central IV or portfolio change can invalidate many dependent quotes.
+  Recompute those locally. Bound reconciliation work and yield between requests
+  so cancellations can run. Avoid a task, full-chain allocation or log per tick.
+- Track callback age with a monotonic clock. Track connection health separately
+  from book and parameter validity. A successful cached read cannot prove a
+  healthy callback stream. Define freshness rules for each required input,
+  allowing for quiet instruments. On disconnect or stale required data, block
+  sends, attempt owned cancellations when possible and alert if unverified.
+  Before resuming, restore subscriptions, get fresh data and reconcile account,
+  positions, orders and fills. Discard events from the previous connection.
+- Process `OnOrder`, `OnTrade` and transaction replies independently of market
+  data. Deduplicate executions and reconcile cumulative fills so the same fill
+  seen through two callbacks counts once. On queue overflow or an event gap,
+  halt new orders and reconcile. Never silently drop execution events.
 
 ## Options: pricing and Greeks
 
@@ -98,8 +119,8 @@ Skeletons and semantics that transfer to any QUIK bot written in C# (or Lua).
 - Windows are PC-local `HH:mm`; `end <= start` = disabled slot (no overnight wrap).
 - Weekdays vs weekends have separate window sets; weekend trading only when
   enabled. Expiry timestamps compare in **UTC**.
-- Flatten (cancel all pending same-side orders) a set guard (e.g. 15 s) before
-  each `TimeEnd`; re-quote immediately at the next `TimeStart`.
+- Cancel verified bot-owned working orders before each `TimeEnd` (e.g. 15 s).
+  Verify final states and late fills. Resume only after normal startup checks.
 
 ## Money and positions
 
@@ -131,16 +152,35 @@ Skeletons and semantics that transfer to any QUIK bot written in C# (or Lua).
 
 - One C# client per Lua bridge pair. To run several bots, start several bridge
   scripts on distinct ports (response even, callback = response + 1).
-- **Within one process, serialize every QUIK call with one lock.** QuikSharp
-  owns a single TCP socket; two legs issuing commands concurrently can interleave
-  request/response frames and desynchronize correlation — which is how a send
-  ends up waiting forever. One global `SemaphoreSlim` is safer than per-leg
-  locks; the cost is that one leg's 20 s send timeout briefly stalls the others.
-- Legs are independent in **pricing and order state**, not in how they talk to
-  QUIK. Reject two legs that resolve to the same option at startup — otherwise
-  each leg's kill sweep cancels the other's order.
-- To verify a slot is free: send a `Ping`; a hang on connect means the pair is
-  already taken by another client.
-- Find the offending process with the OS TCP table: the `LISTENING` pid belongs
-  to the terminal, the `ESTABLISHED` pid is your client — kill the client, not
-  the terminal.
+- Reserve both ports and the bot ID before connecting. Check for overlap with
+  other profiles and active clients. Use bounded connection timeouts and report
+  conflicts. Never terminate another bot automatically.
+- Serialize bridge work per connection, with urgent cancels ahead of queued
+  reads. An in-flight request can still delay cancellation. Keep reports, file
+  access and notifications outside the request queue.
+- Persist order ownership across restarts. Verify account, class, instrument,
+  side and broker ticket against the bot's records. An account, ticker prefix or
+  port alone never proves ownership. Leave ambiguous and manual orders untouched.
+- Allow intentional two-sided quoting; reject duplicate owners per side. Block
+  overlapping live instruments across bots unless coordinated. Check all account
+  orders for self-crossing and include pending exposure in limits. Separate
+  processes can race; use exclusive instrument reservations or shared controls.
+  Assign one hedge owner per exposure to prevent duplicate hedges.
+
+## Verification before live use
+
+- Build and run the C# bot with Python unavailable. For migrations compare
+  fixed-time pricing, Greeks, tick rounding and quote decisions with reference
+  fixtures. Report unsupported settings and fail closed on unsupported live rules.
+- Replay a simulated bridge with request counters. Outside startup and scheduled
+  reconciliation, a book event should cause zero book reads; a parameter burst
+  should read only dirty instruments. Verify a final update arriving mid-read
+  reaches the strategy. Check an empty book side clears the previous level.
+- Test stale feeds, disconnect/reconnect, duplicate and reordered fills, partial
+  fills during cancellation, late acceptance, restart with manual orders and
+  session shutdown. Assert zero trading mutations in every read-only path.
+- Under representative bursts record request counts, queue depth, oldest pending
+  work, callback-to-decision latency and cancel queue delay (p50/p95/p99 and
+  maximum). Separate local queue delay from broker confirmation time. Aggregate
+  metrics periodically. Use a real terminal read-only first; live transaction
+  tests require explicit authorization.
